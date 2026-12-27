@@ -40,6 +40,16 @@
 - srs: array of {id, rep, ef, nr, lr, cc, ic}
 - classWords: array of {id, h, p, e, g:"class"}
 - streak: {count, last}
+- dailyReviews: {date, count}
+- Recovery snapshots: users/{uid}/snapshots/{daily,weekly,monthly}
+
+## Study-day history + streak freezes (Firestore: users/{uid}/stats/activity)
+- Separate document on purpose: never touches the progress doc. Logic in src/activity.js, UI in src/StudyDays.jsx
+- days: {"YYYY-MM-DD": reviewCount}, frozen: string[] (days covered by a freeze), grants: string[] ("YYYY-MM" months a freeze was granted), best: longest streak, lost: streak that was reset today (so a freeze can still restore it)
+- Freezes available = grants.length - frozen.length; one granted per month, max 2 held
+- Using a freeze only rewrites streak {count,last} in the progress doc (same shape)
+- Study preferences (direction, mode, session size) are per-device in localStorage key shifu_prefs
+- firestore.rules must be deployed before the client when rules change: firebase deploy --only firestore:rules
 
 ## Vocabulary
 - Book 2 Chapters 11-20: 375 words across 20 dialogues

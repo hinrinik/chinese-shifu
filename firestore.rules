@@ -35,6 +35,23 @@ service cloud.firestore {
         && request.resource.data.data.imported.size() <= 200;
     }
 
+    // Study-day history + streak freezes. Separate from the progress document, same owner-only access.
+    match /users/{userId}/stats/{docId} {
+      allow read: if request.auth != null
+        && request.auth.uid == userId
+        && docId == 'activity';
+
+      allow write: if request.auth != null
+        && request.auth.uid == userId
+        && docId == 'activity'
+        && request.resource.data.keys().hasOnly(
+             ['days', 'frozen', 'grants', 'best', 'lost', 'bf', 'updatedAt']
+           )
+        && request.resource.data.days.size() <= 5000
+        && request.resource.data.frozen.size() <= 500
+        && request.resource.data.grants.size() <= 500;
+    }
+
     // Deny all other access
     match /{document=**} {
       allow read, write: if false;

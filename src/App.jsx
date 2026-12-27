@@ -3,6 +3,8 @@ import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "firebase/auth";
 import { initializeFirestore, doc, getDoc, setDoc } from "firebase/firestore";
 import { BOOK1_WORDS, BOOK1_DIALOGUES, BOOK1_CH_TITLES } from "./book1-vocabulary.js";
+import { emptyAct, cleanAct, mergeAct, grantMonthly, backfill, freezeOffer, applyFreeze, fzLeft } from "./activity.js";
+import StudyDays, { FreezeBanner } from "./StudyDays.jsx";
 
 const firebaseConfig = {apiKey:"AIzaSyB_3Mk9PwDV8bse39j9eAZ1ObADU22Ri1I",authDomain:"chinese-shufu.firebaseapp.com",projectId:"chinese-shufu",storageBucket:"chinese-shufu.firebasestorage.app",messagingSenderId:"514368919622",appId:"1:514368919622:web:268230647169821359d247",measurementId:"G-SEZLYZHVFT"};
 // Safari (especially Private Browsing) can block Firestore's default streaming transport;
@@ -86,6 +88,8 @@ const reshuffleOverdue=list=>{
   return out;
 };
 const MAX_FIELD=200,MAX_CSV_ROWS=500,MAX_CSV_FILE=512*1024;
+const PREFS_KEY="shifu_prefs";
+const PREFS=(()=>{try{return JSON.parse(localStorage.getItem(PREFS_KEY))||{};}catch{return {};}})();
 const san=s=>typeof s==="string"?s.slice(0,MAX_FIELD):"";
 const valSrs=c=>({id:Number(c.id)||0,rep:Math.max(0,Math.min(6,Math.floor(Number(c.rep)||0))),ef:Number(c.ef)||2.5,nr:typeof c.nr==="number"&&c.nr>0?c.nr:Date.now(),lr:typeof c.lr==="number"&&c.lr>0?c.lr:null,cc:Math.max(0,Math.floor(Number(c.cc)||0)),ic:Math.max(0,Math.floor(Number(c.ic)||0))});
 async function sv(uid,d){try{const safe={imported:(d.imported||[]).filter(k=>typeof k==="string").map(san),srs:(d.srs||[]).map(valSrs),classWords:(d.classWords||[]).map(c=>({id:Number(c.id)||0,h:san(c.h),p:san(c.p),e:san(c.e),g:san(c.g)})),streak:{count:Math.max(0,Math.floor(Number(d.streak?.count)||0)),last:typeof d.streak?.last==="string"?d.streak.last.slice(0,10):null},dailyReviews:{date:typeof d.dailyReviews?.date==="string"?d.dailyReviews.date.slice(0,10):null,count:Math.max(0,Math.floor(Number(d.dailyReviews?.count)||0))},updatedAt:Date.now()};await setDoc(doc(db,"users",uid),safe);}catch(e){console.error(e);}}
@@ -95,9 +99,16 @@ async function ld(uid){try{const s=await getDoc(doc(db,"users",uid));if(s.exists
 // `lr` (last reviewed) is the tiebreaker: whichever side most recently reviewed a card wins for that card.
 const mergeSrsArr=(local,remote)=>{const m={};(remote||[]).forEach(c=>{m[c.id]=c;});(local||[]).forEach(c=>{const r=m[c.id];if(!r||(c.lr||0)>=(r.lr||0))m[c.id]=c;});return Object.values(m);};
 const mergeClassWords=(local,remote)=>{const m={};(remote||[]).forEach(c=>{m[c.id]=c;});(local||[]).forEach(c=>{m[c.id]=c;});return Object.values(m);};
-const mergeStreak=(local,remote)=>{if(!remote)return local;if(!local)return remote;return(local.last||"")>=(remote.last||"")?local:remote;};
-const mergeDRev=(local,remote)=>{if(!remote)return local;if(!local)return remote;return(local.date||"")>=(remote.date||"")?local:remote;};
+const mergeStreak=(local,remote)=>{if(!remote)return local;if(!local)return remote;const a=local.last||"",b=remote.last||"";if(a!==b)return a>b?local:remote;return(local.count||0)>=(remote.count||0)?local:remote;};
+const mergeDRev=(local,remote)=>{if(!remote)return local;if(!local)return remote;const a=local.date||"",b=remote.date||"";if(a!==b)return a>b?local:remote;return(local.count||0)>=(remote.count||0)?local:remote;};
 const mergePayload=(local,remote)=>{if(!remote)return local;return{imported:Array.from(new Set([...(local.imported||[]),...(remote.imported||[])])),srs:mergeSrsArr(local.srs,remote.srs),classWords:mergeClassWords(local.classWords,remote.classWords),streak:mergeStreak(local.streak,remote.streak),dailyReviews:mergeDRev(local.dailyReviews,remote.dailyReviews)};};
+
+// Study-day history + streak freezes: users/{uid}/stats/activity — a separate document from the progress doc above.
+// ldAct throws on a failed read (unlike ld) so a save can skip writing instead of overwriting unseen remote data.
+const actRef=uid=>doc(db,"users",uid,"stats","activity");
+async function ldAct(uid){const s=await getDoc(actRef(uid));return s.exists()?s.data():null;}
+async function svAct(uid,a){const c=cleanAct(a);await setDoc(actRef(uid),{...c,updatedAt:Date.now()});}
+const actKey=uid=>"shifu_activity_"+uid;
 
 // Grandfather-father-son recovery snapshots: users/{uid}/snapshots/{daily,weekly,monthly}.
 // Rotated opportunistically on app load — no backend/Cloud Function needed.
@@ -127,14 +138,23 @@ export default function App(){
   const[imp,setImp]=useState([]);const[cards,setCards]=useState([]);const[cw,setCw]=useState([]);
   const[streak,setStreak]=useState({count:0,last:null});const[dRev,setDRev]=useState({date:null,count:0});const[cloudOk,setCloudOk]=useState(false);const[saving,setSaving]=useState(false);
   const[vw,setVw]=useState("home");const[cur,setCur]=useState(null);const[fl,setFl]=useState(false);const[ft,setFt]=useState("all");
-  const[st,setSt]=useState({r:0,c:0});const[sp,setSp]=useState(false);const[an,setAn]=useState("");const[sr,setSr]=useState("");const[expWord,setExpWord]=useState(null);const[editW,setEditW]=useState({h:"",p:"",e:""});const[editStg,setEditStg]=useState(null);const[qd,setQd]=useState("py");const[showSett,setShowSett]=useState(false);const[csvPv,setCsvPv]=useState(null);
+  const[st,setSt]=useState({r:0,c:0});const[sp,setSp]=useState(false);const[an,setAn]=useState("");const[sr,setSr]=useState("");const[expWord,setExpWord]=useState(null);const[editW,setEditW]=useState({h:"",p:"",e:""});const[editStg,setEditStg]=useState(null);const[qd,setQd]=useState(()=>["hz","py","en"].includes(PREFS.qd)?PREFS.qd:"py");const[showSett,setShowSett]=useState(false);const[csvPv,setCsvPv]=useState(null);
+  const[act,setAct]=useState(emptyAct);const[actOk,setActOk]=useState(false);
   const[reshAsk,setReshAsk]=useState(false);const[reshN,setReshN]=useState(0);
-  const[mc,setMc]=useState(20);const[qu,setQu]=useState([]);const[md,setMd]=useState("flashcard");
+  const[mc,setMc]=useState(()=>PREFS.mc==="all"?Infinity:[10,20].includes(PREFS.mc)?PREFS.mc:20);const[qu,setQu]=useState([]);const[md,setMd]=useState(()=>["flashcard","typing"].includes(PREFS.md)?PREFS.md:"flashcard");
+  // Study preferences are per-device UI settings, kept in their own localStorage key — never part of the synced progress document.
+  useEffect(()=>{try{localStorage.setItem(PREFS_KEY,JSON.stringify({qd,md,mc:mc===Infinity?"all":mc}));}catch{/* ignore quota/private-mode errors */}},[qd,md,mc]);
   const[ty,setTy]=useState("");const[tr2,setTr2]=useState(null);const[nw,setNw]=useState({h:"",p:"",e:""});const rf=useRef(null);const loadedRef=useRef(false);const prevDataRef=useRef(null);const hadDataRef=useRef(false);
 
   useEffect(()=>{const u=onAuthStateChanged(auth,u=>{setUser(u);setAL(false);});return u;},[]);
   const restoreFromData=(data)=>{const il=data.imported||[];setImp(il);const sm={};(data.srs||[]).forEach(s=>{sm[s.id]=s;});setCards(AW.filter(w=>il.includes(w.g)).map(w=>{const s=sm[w.id];return s?{...w,...s}:ic(w);}));setCw((data.classWords||[]).map(w=>{const s=sm[w.id];return s?{...w,...s}:w;}));setStreak(data.streak||{count:0,last:null});setDRev(data.dailyReviews||{date:null,count:0});};
-  useEffect(()=>{if(!user){setCloudOk(false);loadedRef.current=false;return;}ld(user.uid).then(data=>{const hasData=data&&((data.srs||[]).length>0||(data.imported||[]).length>0);if(hasData){prevDataRef.current=data;hadDataRef.current=true;restoreFromData(data);try{localStorage.setItem("shifu_backup_"+user.uid,JSON.stringify(data));}catch{/* ignore quota/private-mode errors */}rotateSnapshots(user.uid,data);}else{let backup=null;try{const raw=localStorage.getItem("shifu_backup_"+user.uid);if(raw)backup=JSON.parse(raw);}catch{/* ignore quota/private-mode errors */}const backupHasData=backup&&((backup.srs||[]).length>0||(backup.imported||[]).length>0);if(backupHasData){prevDataRef.current=backup;hadDataRef.current=true;restoreFromData(backup);console.warn("Restored from local backup — cloud was empty");rotateSnapshots(user.uid,backup);}else{hadDataRef.current=false;}}loadedRef.current=true;setCloudOk(true);});},[user]);
+  useEffect(()=>{if(!user){setCloudOk(false);loadedRef.current=false;return;}ld(user.uid).then(data=>{const hasData=data&&((data.srs||[]).length>0||(data.imported||[]).length>0);let backup=null;try{const raw=localStorage.getItem("shifu_backup_"+user.uid);if(raw)backup=JSON.parse(raw);}catch{/* ignore quota/private-mode errors */}const backupHasData=backup&&((backup.srs||[]).length>0||(backup.imported||[]).length>0);if(hasData){
+      // This device's local backup is written synchronously on every review, so it can hold reviews whose
+      // cloud save never finished (tab closed / phone locked right after a session). Merge it in instead of
+      // discarding it: the cloud copy wins every tie, the backup only wins for cards it reviewed more recently.
+      // The save effect below then pushes the merged result up. Snapshots keep rotating from the cloud copy.
+      const merged=backupHasData?mergePayload(data,backup):data;
+      prevDataRef.current=merged;hadDataRef.current=true;restoreFromData(merged);try{localStorage.setItem("shifu_backup_"+user.uid,JSON.stringify(merged));}catch{/* ignore quota/private-mode errors */}rotateSnapshots(user.uid,data);}else{if(backupHasData){prevDataRef.current=backup;hadDataRef.current=true;restoreFromData(backup);console.warn("Restored from local backup — cloud was empty");rotateSnapshots(user.uid,backup);}else{hadDataRef.current=false;}}loadedRef.current=true;setCloudOk(true);});},[user]);
   useEffect(()=>{
     if(!user||!cloudOk||!loadedRef.current)return;
     const newSrsCount=[...cards,...cw].length;const newImpCount=imp.length;
@@ -165,9 +185,47 @@ export default function App(){
     return()=>{clearTimeout(t);document.removeEventListener("visibilitychange",onHide);window.removeEventListener("pagehide",onPageHide);};
   },[cards,cw,imp,streak,dRev,user,cloudOk]);
 
-  const uStreak=(newDRevCount,updatedCards,updatedCw)=>{const today=td();setStreak(p=>{if(p.last===today)return p;const allCards=[...updatedCards,...updatedCw];const dueLeft=gd(allCards).length;if(newDRevCount>=10||dueLeft===0){const y=new Date(Date.now()-DAY).toISOString().slice(0,10);return p.last===y?{count:p.count+1,last:today}:{count:1,last:today};}return p;});};
+  // Load study-day history once the progress doc is in. Local copy + cloud copy are merged; a failed
+  // cloud read just means we run from the local copy. First run reconstructs past days from existing cards.
+  useEffect(()=>{
+    if(!user||!cloudOk){setActOk(false);return;}
+    let dead=false;const uid=user.uid;
+    const srs=[...cards,...cw],stk=streak;
+    (async()=>{
+      let local=null;try{const raw=localStorage.getItem(actKey(uid));if(raw)local=JSON.parse(raw);}catch{/* ignore quota/private-mode errors */}
+      let remote=null;try{remote=await ldAct(uid);}catch(e){console.error(e);}
+      if(dead)return;
+      let a=mergeAct(local,remote);
+      if(!a.bf&&srs.length>0)a=backfill(a,srs,stk);
+      a=grantMonthly(a,td());
+      setAct(a);setActOk(true);
+    })();
+    return()=>{dead=true;};
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per sign-in/load; cards & streak are read as loaded
+  },[user,cloudOk]);
+  useEffect(()=>{
+    if(!user||!actOk)return;
+    const uid=user.uid;
+    try{localStorage.setItem(actKey(uid),JSON.stringify(cleanAct(act)));}catch{/* ignore quota/private-mode errors */}
+    let flushed=false;
+    const flush=()=>{if(flushed)return;flushed=true;ldAct(uid).then(remote=>svAct(uid,mergeAct(act,remote))).catch(e=>console.error(e));};
+    const t=setTimeout(flush,2000);
+    const onHide=()=>{if(document.visibilityState==="hidden"){clearTimeout(t);flush();}};
+    const onPageHide=()=>{clearTimeout(t);flush();};
+    document.addEventListener("visibilitychange",onHide);
+    window.addEventListener("pagehide",onPageHide);
+    return()=>{clearTimeout(t);document.removeEventListener("visibilitychange",onHide);window.removeEventListener("pagehide",onPageHide);};
+  },[act,user,actOk]);
+  useEffect(()=>{if(actOk&&streak.count>act.best)setAct(a=>({...a,best:Math.max(a.best,streak.count)}));},[actOk,streak.count,act.best]);
+  const fzOffer=actOk?freezeOffer(act,streak,td()):null;
+  const doFreeze=()=>{const today=td();const o=freezeOffer(act,streak,today);if(!o)return;const r=applyFreeze(act,o,today);setAct(r.act);setStreak(r.streak);};
+
+  const uStreak=(newDRevCount,updatedCards,updatedCw)=>{const today=td();
+    // If this session is about to reset a broken streak, remember it so a streak freeze can still restore it today.
+    if(streak.last!==today&&streak.count>0&&(newDRevCount>=10||gd([...updatedCards,...updatedCw]).length===0)){const y0=new Date(Date.now()-DAY).toISOString().slice(0,10);if(streak.last!==y0)setAct(a=>({...a,lost:{count:streak.count,last:streak.last,on:today}}));}
+    setStreak(p=>{if(p.last===today)return p;const allCards=[...updatedCards,...updatedCw];const dueLeft=gd(allCards).length;if(newDRevCount>=10||dueLeft===0){const y=new Date(Date.now()-DAY).toISOString().slice(0,10);return p.last===y?{count:p.count+1,last:today}:{count:1,last:today};}return p;});};
   const sIn=async()=>{try{await signInWithPopup(auth,gProv);}catch(e){console.error(e);}};
-  const sOut=async()=>{try{loadedRef.current=false;setCloudOk(false);hadDataRef.current=false;await signOut(auth);setCards([]);setCw([]);setImp([]);prevDataRef.current=null;setVw("home");}catch(e){console.error(e);}};
+  const sOut=async()=>{try{loadedRef.current=false;setCloudOk(false);hadDataRef.current=false;setActOk(false);await signOut(auth);setAct(emptyAct());setCards([]);setCw([]);setImp([]);prevDataRef.current=null;setVw("home");}catch(e){console.error(e);}};
 
   const ac=[...cards,...cw],fc2=ft==="all"?ac:ft==="class"?cw:ac.filter(c=>c.g===ft),du=gd(fc2);
   const impD=k=>{if(imp.includes(k))return;setCards(p=>[...p,...AW.filter(w=>w.g===k).map(ic)]);setImp(p=>[...p,k]);};
@@ -175,8 +233,8 @@ export default function App(){
   const parseCsv=f=>{if(f.size>MAX_CSV_FILE){alert("File too large (max 512 KB)");return;}const r=new FileReader();r.onload=e=>{const txt=e.target.result.trim();if(!txt)return;const sep=txt.includes("\t")?"\t":",";const rows=txt.split(/\r?\n/).slice(0,MAX_CSV_ROWS+1).map(l=>l.split(sep).map(c=>san(c.trim().replace(/^["']|["']$/g,""))));let data=rows;if(data.length>1&&/^(hanzi|chinese|汉字)/i.test(data[0][0]))data=data.slice(1);data=data.slice(0,MAX_CSV_ROWS);const words=data.filter(r=>r.length>=2&&r[0]).map(r=>({h:r[0],p:r.length>=3?r[1]:"",e:r.length>=3?r[2]:r[1]}));if(words.length)setCsvPv(words);};r.readAsText(f);};
   const confirmCsv=()=>{if(!csvPv)return;const base=2000+Date.now()%1e6;const nws=csvPv.map((w,i)=>ic({id:base+i,h:san(w.h),p:san(w.p),e:san(w.e),g:"class"}));setCw(p=>[...p,...nws]);setCsvPv(null);};
   const doReshuffle=()=>{const m=reshuffleOverdue([...cards,...cw]);const up=p=>p.map(c=>m[c.id]?{...c,...m[c.id]}:c);setCards(up);setCw(up);setReshN(Object.keys(m).length);setReshAsk(false);};
-  const go=()=>{setSt({r:0,c:0});const d=shuffle(gd(ft==="all"?ac:ft==="class"?cw:ac.filter(c=>c.g===ft)).slice(0,mc));if(d.length){setQu(d);setCur(d[0]);setFl(false);setSp(false);setTy("");setTr2(null);setVw("review");}};
-  const rate=ok=>{if(!cur)return;setAn(ok?"correct":"incorrect");setTimeout(()=>{setAn("");const isRetry=!!cur._retry;if(isRetry&&ok){setSt(s=>({r:s.r+1,c:s.c+1}));setQu(p=>{const r=p.filter(c=>c.id!==cur.id);if(r.length){setCur(r[0]);setFl(false);setSp(false);setTy("");setTr2(null);setTimeout(()=>{if(rf.current)rf.current.focus();},100);}else setVw("summary");return r;});return;}const rep=ok?cur.rep+1:1;const nxt=dueIn(SD[Math.min(rep,6)]);const up=p=>p.map(c=>c.id===cur.id?{...c,rep,nr:nxt,lr:Date.now(),cc:c.cc+(ok?1:0),ic:c.ic+(ok?0:1)}:c);const newCards=cur.g==="class"?cards:up(cards);const newCw=cur.g==="class"?up(cw):cw;if(cur.g==="class")setCw(up);else setCards(up);const today=td();const newDRev=dRev.date===today?{date:today,count:dRev.count+1}:{date:today,count:1};setDRev(newDRev);uStreak(newDRev.count,newCards,newCw);setSt(s=>({r:s.r+1,c:s.c+(ok?1:0)}));setQu(p=>{const r=p.filter(c=>c.id!==cur.id);if(!ok)r.push({...cur,rep,_retry:true});if(r.length){setCur(r[0]);setFl(false);setSp(false);setTy("");setTr2(null);setTimeout(()=>{if(rf.current)rf.current.focus();},100);}else setVw("summary");return r;});},450);};
+  const go=()=>{setSt({r:0,c:0});const d=shuffle(gd(ft==="all"?ac:ft==="class"?cw:ac.filter(c=>c.g===ft)).slice(0,mc));if(d.length){setShowSett(false);setReshAsk(false);setReshN(0);setQu(d);setCur(d[0]);setFl(false);setSp(false);setTy("");setTr2(null);setVw("review");}};
+  const rate=ok=>{if(!cur)return;setAn(ok?"correct":"incorrect");setTimeout(()=>{setAn("");const isRetry=!!cur._retry;if(isRetry&&ok){setSt(s=>({r:s.r+1,c:s.c+1}));setQu(p=>{const r=p.filter(c=>c.id!==cur.id);if(r.length){setCur(r[0]);setFl(false);setSp(false);setTy("");setTr2(null);setTimeout(()=>{if(rf.current)rf.current.focus();},100);}else setVw("summary");return r;});return;}const rep=ok?cur.rep+1:1;const nxt=dueIn(SD[Math.min(rep,6)]);const up=p=>p.map(c=>c.id===cur.id?{...c,rep,nr:nxt,lr:Date.now(),cc:c.cc+(ok?1:0),ic:c.ic+(ok?0:1)}:c);const newCards=cur.g==="class"?cards:up(cards);const newCw=cur.g==="class"?up(cw):cw;if(cur.g==="class")setCw(up);else setCards(up);const today=td();const newDRev=dRev.date===today?{date:today,count:dRev.count+1}:{date:today,count:1};setDRev(newDRev);setAct(a=>({...a,days:{...a.days,[today]:(a.days[today]||0)+1}}));uStreak(newDRev.count,newCards,newCw);setSt(s=>({r:s.r+1,c:s.c+(ok?1:0)}));setQu(p=>{const r=p.filter(c=>c.id!==cur.id);if(!ok)r.push({...cur,rep,_retry:true});if(r.length){setCur(r[0]);setFl(false);setSp(false);setTy("");setTr2(null);setTimeout(()=>{if(rf.current)rf.current.focus();},100);}else setVw("summary");return r;});},450);};
   const chk=()=>{if(!cur||tr2)return;const r=fm(ty,qd==="en"?cur.p:cur.e);setTr2(r);setFl(true);if(r!=="wrong")setTimeout(()=>rate(true),1e3);};
 
   useEffect(()=>{if(vw!=="review")return;const h=e=>{if(md==="flashcard"&&e.code==="Space"&&!fl){e.preventDefault();setFl(true);}if(fl&&(md==="flashcard"||(md==="typing"&&tr2==="wrong"))){if(e.code==="ArrowLeft"){e.preventDefault();rate(false);}if(e.code==="ArrowRight"){e.preventDefault();rate(true);}}};window.addEventListener("keydown",h);return()=>window.removeEventListener("keydown",h);},[vw,md,fl,tr2]);
@@ -196,6 +254,7 @@ export default function App(){
     <main style={T.main}>
 
     {vw==="home"&&<div style={{animation:"fu .4s ease both"}}>
+      <FreezeBanner offer={fzOffer} left={fzLeft(act)} onUse={doFreeze}/>
       <div style={{display:"flex",gap:8,marginBottom:14}}>{[{v:du.length,l:"Due",c:"#e07a5f"},{v:ac.length,l:"Active",c:"#6366f1"},{v:sdd[6],l:"Mastered",c:"#8b5cf6"}].map((s,i)=><div key={i} style={{flex:1,textAlign:"center",padding:"12px 4px",borderRadius:10,background:"#fff",border:"1px solid #f1f5f9"}}><div style={{fontSize:24,fontWeight:700,color:s.c,fontFamily:"'Noto Serif SC',serif"}}>{s.v}</div><div style={{fontSize:9,color:"#94a3b8",textTransform:"uppercase",marginTop:1}}>{s.l}</div></div>)}</div>
       {ac.length===0?<div style={{textAlign:"center",padding:"40px 20px",color:"#94a3b8"}}><p style={{fontSize:32,marginBottom:8}}>📚</p><p style={{fontSize:14,fontWeight:600,color:"#64748b"}}>No words imported yet</p><p style={{fontSize:12,marginTop:4}}>Go to <span style={{color:"#e07a5f",cursor:"pointer",fontWeight:600}} onClick={()=>setVw("chapters")}>Chapters</span> to import vocabulary.</p></div>:<>
         <div style={{background:"#fff",borderRadius:10,padding:12,border:"1px solid #f1f5f9",marginBottom:12}}><div style={{fontSize:10,fontWeight:600,color:"#64748b",marginBottom:6}}>SRS Stages</div><div style={{display:"flex",gap:1,height:6,borderRadius:3,overflow:"hidden",background:"#f1f5f9",marginBottom:6}}>{sdd.map((n,i)=>n>0&&<div key={i} style={{width:`${(n/ac.length)*100}%`,background:SC[i]}}/>)}</div><div style={{display:"flex",flexWrap:"wrap",gap:5}}>{SL.map((l,i)=>sdd[i]>0&&<span key={i} style={{fontSize:9,color:"#64748b",display:"flex",alignItems:"center",gap:2}}><span style={{width:6,height:6,borderRadius:1,background:SC[i],display:"inline-block"}}/>{l}: {sdd[i]}</span>)}</div></div>
@@ -257,7 +316,7 @@ export default function App(){
 
     {vw==="summary"&&<div style={{display:"flex",justifyContent:"center",paddingTop:24,animation:"fu .4s ease both"}}><div style={{background:"#fff",borderRadius:14,padding:"32px 24px",textAlign:"center",maxWidth:360,width:"100%",border:"1px solid #f1f5f9"}}><span style={{fontSize:40,display:"block",marginBottom:8}}>🎉</span><h2 style={{fontSize:18,fontWeight:700,color:"#2d3748",marginBottom:4}}>Session Complete!</h2><div style={{display:"flex",alignItems:"center",justifyContent:"center",gap:3,marginBottom:16}}><span>🔥</span><span style={{fontSize:12,fontWeight:600,color:"#ea580c"}}>{streak.count} day streak</span></div><div style={{display:"flex",justifyContent:"center",gap:20,marginBottom:20}}>{[{v:st.r,l:"Reviewed",c:"#6366f1"},{v:st.c,l:"Correct",c:"#22c55e"},{v:st.r-st.c,l:"Retry",c:"#ef4444"}].map((s,i)=><div key={i}><span style={{fontSize:24,fontWeight:700,fontFamily:"'Noto Serif SC',serif",color:s.c,display:"block"}}>{s.v}</span><span style={{fontSize:9,color:"#94a3b8"}}>{s.l}</span></div>)}</div><button onClick={()=>setVw("home")} style={T.btn}>Home</button></div></div>}
 
-    {vw==="progress"&&<div style={{animation:"fu .4s ease both"}}><h2 style={T.sc}>Progress</h2><div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:6,marginBottom:14}}>{[{l:"Active",v:ac.length,c:"#6366f1"},{l:"Mastered",v:mst,c:"#8b5cf6"},{l:"Learning",v:lrn,c:"#eab308"},{l:"New",v:nwc,c:"#94a3b8"},{l:"Reviews",v:ttr,c:"#e07a5f"},{l:"Accuracy",v:`${acc2}%`,c:"#22c55e"}].map((s,i)=><div key={i} style={{background:"#fff",borderRadius:10,padding:"11px 4px",textAlign:"center",border:"1px solid #f1f5f9"}}><div style={{fontSize:18,fontWeight:700,fontFamily:"'Noto Serif SC',serif",color:s.c}}>{s.v}</div><div style={{fontSize:9,color:"#94a3b8",textTransform:"uppercase"}}>{s.l}</div></div>)}</div>
+    {vw==="progress"&&<div style={{animation:"fu .4s ease both"}}><h2 style={T.sc}>Study days</h2><StudyDays act={act} streak={streak} today={td()} offer={fzOffer} onFreeze={doFreeze}/><h2 style={T.sc}>Progress</h2><div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:6,marginBottom:14}}>{[{l:"Active",v:ac.length,c:"#6366f1"},{l:"Mastered",v:mst,c:"#8b5cf6"},{l:"Learning",v:lrn,c:"#eab308"},{l:"New",v:nwc,c:"#94a3b8"},{l:"Reviews",v:ttr,c:"#e07a5f"},{l:"Accuracy",v:`${acc2}%`,c:"#22c55e"}].map((s,i)=><div key={i} style={{background:"#fff",borderRadius:10,padding:"11px 4px",textAlign:"center",border:"1px solid #f1f5f9"}}><div style={{fontSize:18,fontWeight:700,fontFamily:"'Noto Serif SC',serif",color:s.c}}>{s.v}</div><div style={{fontSize:9,color:"#94a3b8",textTransform:"uppercase"}}>{s.l}</div></div>)}</div>
       <div style={{background:"#fff",borderRadius:10,padding:12,border:"1px solid #f1f5f9",marginBottom:12}}><div style={{fontSize:11,fontWeight:600,color:"#2d3748",marginBottom:8}}>SRS Stages</div>{SL.map((l,i)=><div key={i} style={{display:"flex",alignItems:"center",gap:7,padding:"4px 0",borderBottom:i<6?"1px solid #f8fafc":"none"}}><span style={{width:8,height:8,borderRadius:2,background:SC[i]}}/><span style={{flex:1,fontSize:11,color:"#475569"}}>{["New","1 day","3 days","1 week","2 weeks","1 month","Mastered"][i]}</span><span style={{fontSize:11,fontWeight:600,color:"#2d3748",width:24,textAlign:"right"}}>{sdd[i]}</span></div>)}</div>
       <div style={{background:"#fff",borderRadius:10,padding:12,border:"1px solid #f1f5f9"}}><div style={{fontSize:11,fontWeight:600,color:"#2d3748",marginBottom:8}}>By Chapter</div>{cw.length>0&&<div style={{display:"flex",alignItems:"center",gap:6,padding:"4px 0",borderBottom:"1px solid #f8fafc"}}><span style={{flex:1,fontSize:11,color:"#475569"}}>📝 My Class Words</span><span style={{fontSize:10,color:"#94a3b8"}}>{cw.filter(c=>c.rep>=6).length}/{cw.length}</span></div>}{imp.map(k=>{const d=DL.find(x=>x.key===k);if(!d)return null;const cc=cards.filter(c=>c.g===k);const m2=cc.filter(c=>c.rep>=6).length;const pct=cc.length?Math.round((m2/cc.length)*100):0;return <div key={k} style={{display:"flex",alignItems:"center",gap:6,padding:"4px 0"}}><span style={{flex:1,fontSize:11,color:"#475569"}}>Ch {d.ch} — {d.t} · D{d.d}</span><div style={{width:60,height:4,borderRadius:2,background:"#f1f5f9",overflow:"hidden"}}><div style={{height:"100%",width:`${pct}%`,background:"#8b5cf6",borderRadius:2}}/></div><span style={{fontSize:10,color:"#94a3b8",width:32,textAlign:"right"}}>{m2}/{cc.length}</span></div>;})}</div>
     </div>}
